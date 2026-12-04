@@ -34,6 +34,9 @@ import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongIterator;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import it.unimi.dsi.fastutil.longs.LongSet;
 import it.unimi.dsi.fastutil.objects.Object2ObjectMap;
 import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ReferenceArrayList;
@@ -83,6 +86,7 @@ public class RapierPhysicsPipeline implements PhysicsPipeline {
     private final Object2ObjectMap<KinematicContraption, TrackedKinematicContraption> activeContraptions = new Object2ObjectOpenHashMap<>();
     private final Long2LongOpenHashMap recentCollisions = new Long2LongOpenHashMap();
     private final ReferenceList<PhysicsPipelineBody> queuedWakeUps = new ReferenceArrayList<>();
+    private final LongSet queuedBlockChanges = new LongOpenHashSet();
     private final double[] poseCache;
     private RapierPhysicsScene scene;
 
@@ -167,6 +171,7 @@ public class RapierPhysicsPipeline implements PhysicsPipeline {
         }
 
         this.queuedWakeUps.clear();
+        this.processQueuedBlockChanges();
     }
 
     /**
@@ -183,6 +188,7 @@ public class RapierPhysicsPipeline implements PhysicsPipeline {
     @Override
     public void tick() {
         this.accelerator.clearCache();
+        this.processQueuedBlockChanges();
     }
 
     /**
@@ -346,11 +352,10 @@ public class RapierPhysicsPipeline implements PhysicsPipeline {
                     for (int by = 0; by < 16; by++) {
                         final BlockPos globalPos = new BlockPos(bx, by, bz).offset(sectionPos.minBlockX(), sectionPos.minBlockY(), sectionPos.minBlockZ());
                         final VoxelNeighborhoodState state = VoxelNeighborhoodState.getState(this.accelerator, globalPos, chunk);
-                        final RapierVoxelColliderData colliderData = this.colliderBakery.getPhysicsDataForBlock(this.accelerator.getBlockState(globalPos));
+                        final int colliderValue = this.getColliderValue(globalPos, this.accelerator.getBlockState(globalPos));
 
                         final int index = bx + (bz << 4) + (by << 8);
 
-                        final int colliderValue = colliderData == null ? 0 : colliderData.handle() + 1;
                         array[index] = packBlockState(state, colliderValue);
                     }
                 }
@@ -392,18 +397,68 @@ public class RapierPhysicsPipeline implements PhysicsPipeline {
         for (final Direction dir : Direction.values()) {
             final BlockPos pos = globalBlockPos.relative(dir);
             final VoxelNeighborhoodState state = VoxelNeighborhoodState.getState(this.accelerator, pos, null);
-            final RapierVoxelColliderData colliderData = this.colliderBakery.getPhysicsDataForBlock(this.level.getBlockState(pos));
+            final int colliderValue = this.getColliderValue(pos, this.level.getBlockState(pos));
 
-            final int colliderValue = colliderData == null ? 0 : colliderData.handle() + 1;
             Rapier3D.changeBlock(this.scene.handle(), pos.getX(), pos.getY(), pos.getZ(), packBlockState(state, colliderValue));
         }
 
         // do it for the block without offset
         final VoxelNeighborhoodState state = VoxelNeighborhoodState.getState(this.accelerator, globalBlockPos, null);
-        final RapierVoxelColliderData colliderData = this.colliderBakery.getPhysicsDataForBlock(newState);
+        final int colliderValue = this.getColliderValue(globalBlockPos, newState);
 
-        final int colliderValue = colliderData == null ? 0 : colliderData.handle() + 1;
         Rapier3D.changeBlock(this.scene.handle(), x, y, z, packBlockState(state, colliderValue));
+    }
+
+    /**
+     * Gets the collider ID to upload for a block in the level.
+     * <p>
+     * Baking the collider of a block-state for the first time modifies the global physics state, which is locked for
+     * the whole duration of a physics step. If a block changes to a state that hasn't been baked yet during the step
+     * (say, a neighbor of a fragile block that got broken by a collision callback), the block is uploaded as empty
+     * and queued to be uploaded again after the step.
+     *
+     * @param pos   the global position of the block
+     * @param state the state of the block
+     * @return the collider ID, or 0 for empty
+     */
+    private int getColliderValue(final BlockPos pos, final BlockState state) {
+        if (SubLevelPhysicsSystem.IN_PHYSICS_STEP && !this.colliderBakery.isBaked(state)) {
+            this.queuedBlockChanges.add(pos.asLong());
+            return 0;
+        }
+
+        final RapierVoxelColliderData colliderData = this.colliderBakery.getPhysicsDataForBlock(state);
+        return colliderData == null ? 0 : colliderData.handle() + 1;
+    }
+
+    /**
+     * Uploads all blocks that changed to a state that couldn't be baked during the physics step
+     */
+    private void processQueuedBlockChanges() {
+        if (this.queuedBlockChanges.isEmpty()) {
+            return;
+        }
+
+        final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        final LongIterator iterator = this.queuedBlockChanges.iterator();
+
+        while (iterator.hasNext()) {
+            pos.set(iterator.nextLong());
+
+            // the chunk could have been unloaded since
+            final LevelChunk chunk = this.level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+            if (chunk == null) {
+                continue;
+            }
+
+            final VoxelNeighborhoodState state = VoxelNeighborhoodState.getState(this.accelerator, pos, null);
+            final RapierVoxelColliderData colliderData = this.colliderBakery.getPhysicsDataForBlock(chunk.getBlockState(pos));
+
+            final int colliderValue = colliderData == null ? 0 : colliderData.handle() + 1;
+            Rapier3D.changeBlock(this.scene.handle(), pos.getX(), pos.getY(), pos.getZ(), packBlockState(state, colliderValue));
+        }
+
+        this.queuedBlockChanges.clear();
     }
 
     @Override

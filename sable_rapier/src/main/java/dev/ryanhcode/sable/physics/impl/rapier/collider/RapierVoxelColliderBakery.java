@@ -8,7 +8,6 @@ import dev.ryanhcode.sable.companion.math.JOMLConversion;
 import dev.ryanhcode.sable.physics.chunk.VoxelNeighborhoodState;
 import dev.ryanhcode.sable.physics.config.block_properties.PhysicsBlockPropertyHelper;
 import dev.ryanhcode.sable.physics.impl.rapier.Rapier3D;
-import net.minecraft.Util;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.block.Blocks;
@@ -18,8 +17,9 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.joml.Vector3d;
 
+import java.util.Map;
 import java.util.Objects;
-import java.util.function.Function;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * A collider bakery that creates and caches collision shapes for blocks in Rapier
@@ -28,7 +28,7 @@ import java.util.function.Function;
  */
 public class RapierVoxelColliderBakery {
     private final @NotNull PhysicsColliderBlockGetter level;
-    private final Function<BlockState, RapierVoxelColliderData> blockPhysicsDataBuilder = Util.memoize(this::buildPhysicsDataForBlock);
+    private final Map<BlockState, RapierVoxelColliderData> blockPhysicsData = new ConcurrentHashMap<>();
 
     /**
      * Creates a new level collider for the given level
@@ -99,7 +99,18 @@ public class RapierVoxelColliderBakery {
      * @return the physics data ID for the block at the given position, or null for empty
      */
     public @Nullable RapierVoxelColliderData getPhysicsDataForBlock(final BlockState state) {
-        final RapierVoxelColliderData data = this.blockPhysicsDataBuilder.apply(Objects.requireNonNull(state, "state"));
+        final RapierVoxelColliderData data = this.blockPhysicsData.computeIfAbsent(Objects.requireNonNull(state, "state"), this::buildPhysicsDataForBlock);
         return data == RapierVoxelColliderData.EMPTY ? null : data;
+    }
+
+    /**
+     * Checks if the collision shape for a block has already been built.
+     * Building a new one modifies the global physics state, which cannot be done during a physics step.
+     *
+     * @param state the state to check
+     * @return if {@link #getPhysicsDataForBlock(BlockState)} will not have to build anything for the state
+     */
+    public boolean isBaked(final BlockState state) {
+        return this.blockPhysicsData.containsKey(state);
     }
 }
